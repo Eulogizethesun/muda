@@ -58,7 +58,7 @@ impl fmt::Display for KeyAccelerator {
 }
 
 // Use openharmony-ability-plugin-menu's MenuItemData for serialization
-use openharmony_ability_plugin_menu::MenuItemData;
+use openharmony_ability_plugin_menu::{MenuClickEvent, MenuItemData};
 
 static COUNTER: Counter = Counter::new();
 
@@ -93,6 +93,13 @@ pub fn set_menu_client(client: openharmony_ability_plugin_menu::MenuClient) {
     }
     // Eagerly initialize the event channel so the sender is registered with
     // plugin-menu before any bridge event can arrive.
+    if let Err(e) = MENU_CLIENT
+        .get()
+        .expect("MENU_CLIENT set immediately before")
+        .set_click_sender(MENU_EVENT_CHANNEL.0.clone())
+    {
+        log::warn!("[muda] failed to register menu click sender: {}", e);
+    }
     let _ = menu_event_receiver();
 }
 
@@ -133,31 +140,30 @@ fn with_menu_client(op: &str, f: impl FnOnce(&openharmony_ability_plugin_menu::M
 }
 
 // ─── Menu event channel (owned by muda) ─────────────────────────────────────
-// muda owns the MENU_EVENT_CHANNEL. The Sender is registered with plugin-menu
-// (via register_menu_event_sender) so on_main_thread_event can forward decoded
-// menu_id strings here. tray-icon also calls send_menu_event() to inject tray
-// menu clicks into this channel. The event listener thread (start_event_listener)
-// consumes from menu_event_receiver().
+// muda owns the MENU_EVENT_CHANNEL. Its Sender is installed on the active
+// session's MenuClient (via set_click_sender in set_menu_client) so
+// on_main_thread_event can forward decoded click events here. tray-icon also
+// calls send_menu_event() to inject tray menu clicks into this channel. The
+// event listener thread (start_event_listener) consumes from
+// menu_event_receiver().
 
 static MENU_EVENT_CHANNEL: once_cell::sync::Lazy<(
-    crossbeam_channel::Sender<String>,
-    crossbeam_channel::Receiver<String>,
-)> = once_cell::sync::Lazy::new(|| {
-    let (tx, rx) = crossbeam_channel::unbounded();
-    // Register our sender with plugin-menu so bridge events reach this channel.
-    openharmony_ability_plugin_menu::register_menu_event_sender(tx.clone());
-    (tx, rx)
-});
+    crossbeam_channel::Sender<MenuClickEvent>,
+    crossbeam_channel::Receiver<MenuClickEvent>,
+)> = once_cell::sync::Lazy::new(crossbeam_channel::unbounded);
 
 /// Returns the menu event receiver (consumed by muda's event listener thread).
-pub fn menu_event_receiver() -> &'static crossbeam_channel::Receiver<String> {
+pub fn menu_event_receiver() -> &'static crossbeam_channel::Receiver<MenuClickEvent> {
     &MENU_EVENT_CHANNEL.1
 }
 
 /// Sends a menu event into muda's channel (called by tray-icon to bridge
 /// StatusBar menu clicks into muda's event stream).
 pub fn send_menu_event(menu_id: String) {
-    let _ = MENU_EVENT_CHANNEL.0.send(menu_id);
+    let _ = MENU_EVENT_CHANNEL.0.send(MenuClickEvent {
+        menu_id,
+        window_id: None,
+    });
 }
 
 // ─── Bridge worker thread ───────────────────────────────────────────────────
@@ -212,11 +218,18 @@ pub fn set_menubar_visible(visible: bool, window_id: &str) {
 /// clears it), routed through the dedicated worker thread — same FIFO
 /// rationale as [`set_menubar_visible`].
 pub fn set_menu_json(json_data: &str, window_id: &str) {
-    let json_data = json_data.to_string();
+    let items = match menu_items_from_json(json_data) {
+        Ok(items) => items,
+        Err(e) => {
+            record_bridge_error("set_menu_json", &e);
+            return;
+        }
+    };
     let window_id = window_id.to_string();
     dispatch_menu_bridge_call(move || {
         with_menu_client("set_menu_json", |client| {
-            if let Err(e) = futures_executor::block_on(client.set_menu_json(json_data, window_id)) {
+            if let Err(e) = futures_executor::block_on(client.set_menubar_items(items, window_id))
+            {
                 record_bridge_error("set_menu_json", &e);
             }
         });
@@ -322,7 +335,7 @@ impl Menu {
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string(&self.to_menu_items()).unwrap_or_default()
+        menu_items_to_json(&self.to_menu_items())
     }
 
     pub fn popup(&self, x: Option<f64>, y: Option<f64>, window_id: &str) -> crate::Result<()> {
@@ -336,9 +349,8 @@ impl Menu {
         // a stale value. collect_check_items clears and rebuilds the map, so
         // this is idempotent.
         collect_check_items(&self.children);
-        let json = self.to_json();
         let request = openharmony_ability_plugin_menu::MenuSetMenubarRequest {
-            json_data: json,
+            items: self.to_menu_items(),
             window_id: window_id.to_string(),
         };
         // Dispatch to the menu bridge worker (fire-and-forget). Without this,
@@ -373,15 +385,12 @@ fn dispatch_popup(
 ) -> crate::Result<()> {
     init_menu_event_listener();
     collect_check_items(children);
-    let json = serde_json::to_string(
-        &children
-            .iter()
-            .map(|c| c.borrow().to_menu_item_data())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_default();
+    let items = children
+        .iter()
+        .map(|c| c.borrow().to_menu_item_data())
+        .collect::<Vec<_>>();
     let request = openharmony_ability_plugin_menu::MenuPopupRequest {
-        json_data: json,
+        items,
         x,
         y,
         window_id: window_id.to_string(),
@@ -672,8 +681,7 @@ impl MenuChild {
             predefined_type,
             checked: self.checked.as_ref().map(|c| c.load(Ordering::Relaxed)),
             icon: self.icon.as_ref().map(|i| {
-                let png_data = encode_rgba_to_png(&i.inner.raw, i.inner.width, i.inner.height);
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_data)
+                encode_rgba_to_png(&i.inner.raw, i.inner.width, i.inner.height)
             }),
             native_icon: self.native_icon.clone(),
             submenu_items: self.children.as_ref().map(|c| {
@@ -794,7 +802,7 @@ impl MenuChild {
         let items: Vec<MenuItemData> = self.children.as_ref().map(|c| {
             c.iter().map(|child| child.borrow().to_menu_item_data()).collect()
         }).unwrap_or_default();
-        serde_json::to_string(&items).unwrap_or_default()
+        menu_items_to_json(&items)
     }
 
     pub fn popup(&self, x: Option<f64>, y: Option<f64>, window_id: &str) -> crate::Result<()> {
@@ -803,6 +811,240 @@ impl MenuChild {
         }
         Ok(())
     }
+}
+
+fn menu_items_to_json(items: &[MenuItemData]) -> String {
+    let values: Vec<serde_json::Value> = items.iter().map(menu_item_to_json_value).collect();
+    serde_json::to_string(&values).unwrap_or_default()
+}
+
+fn menu_item_to_json_value(item: &MenuItemData) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    let mut obj = Map::new();
+    obj.insert("id".to_string(), Value::String(item.id.clone()));
+    obj.insert("type".to_string(), Value::String(item.item_type.clone()));
+    // Legacy serde emitted `text` and `enabled` unconditionally (null when
+    // absent); keep both keys present so `to_json` stays byte-shape compatible.
+    obj.insert(
+        "text".to_string(),
+        item.text
+            .as_ref()
+            .map(|text| Value::String(text.clone()))
+            .unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "enabled".to_string(),
+        item.enabled
+            .map(Value::Bool)
+            .unwrap_or(Value::Null),
+    );
+    if let Some(accelerator) = &item.accelerator {
+        obj.insert(
+            "accelerator".to_string(),
+            Value::String(accelerator.clone()),
+        );
+    }
+    if let Some(display_only) = item.accelerator_display_only {
+        obj.insert(
+            "acceleratorDisplayOnly".to_string(),
+            Value::Bool(display_only),
+        );
+    }
+    if let Some(predefined_type) = &item.predefined_type {
+        obj.insert(
+            "predefinedType".to_string(),
+            Value::String(predefined_type.clone()),
+        );
+    }
+    if let Some(checked) = item.checked {
+        obj.insert("checked".to_string(), Value::Bool(checked));
+    }
+    if let Some(icon) = &item.icon {
+        // Keep the legacy JSON shape (base64 string) for `to_json` callers;
+        // the bridge itself now carries raw PNG bytes.
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, icon);
+        obj.insert("icon".to_string(), Value::String(encoded));
+    }
+    if let Some(native_icon) = &item.native_icon {
+        obj.insert(
+            "nativeIcon".to_string(),
+            Value::String(native_icon.clone()),
+        );
+    }
+    if let Some(submenu_items) = &item.submenu_items {
+        obj.insert(
+            "submenuItems".to_string(),
+            Value::Array(submenu_items.iter().map(menu_item_to_json_value).collect()),
+        );
+    }
+    if let Some(metadata) = &item.about_metadata {
+        let mut meta = Map::new();
+        if let Some(v) = &metadata.name {
+            meta.insert("name".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.version {
+            meta.insert("version".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.short_version {
+            meta.insert("shortVersion".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.authors {
+            meta.insert(
+                "authors".to_string(),
+                Value::Array(v.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if let Some(v) = &metadata.comments {
+            meta.insert("comments".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.copyright {
+            meta.insert("copyright".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.license {
+            meta.insert("license".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.website {
+            meta.insert("website".to_string(), Value::String(v.clone()));
+        }
+        obj.insert("aboutMetadata".to_string(), Value::Object(meta));
+    }
+    Value::Object(obj)
+}
+
+fn menu_items_from_json(json_data: &str) -> Result<Vec<MenuItemData>, String> {
+    let value: serde_json::Value = serde_json::from_str(json_data)
+        .map_err(|e| format!("invalid menu JSON: {e}"))?;
+    let array = value
+        .as_array()
+        .ok_or_else(|| "invalid menu JSON: expected an array".to_string())?;
+    array.iter().map(menu_item_from_json_value).collect()
+}
+
+fn menu_item_from_json_value(value: &serde_json::Value) -> Result<MenuItemData, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "invalid menu item JSON: expected an object".to_string())?;
+    let string_field = |key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("invalid menu item JSON: '{key}' must be a string")),
+        }
+    };
+    let bool_field = |key: &str| -> Result<Option<bool>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("invalid menu item JSON: '{key}' must be a boolean")),
+        }
+    };
+
+    let id = string_field("id")?
+        .ok_or_else(|| "invalid menu item JSON: missing 'id'".to_string())?;
+    let item_type = string_field("type")?
+        .ok_or_else(|| "invalid menu item JSON: missing 'type'".to_string())?;
+
+    let icon = match obj.get("icon") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(encoded)) => {
+            let bytes =
+                base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+                    .map_err(|e| format!("invalid menu item JSON: bad base64 icon: {e}"))?;
+            Some(bytes)
+        }
+        Some(serde_json::Value::Array(values)) => {
+            let mut bytes = Vec::with_capacity(values.len());
+            for entry in values {
+                let byte = entry
+                    .as_u64()
+                    .filter(|v| *v <= u8::MAX as u64)
+                    .ok_or_else(|| {
+                        "invalid menu item JSON: icon array must contain bytes".to_string()
+                    })?;
+                bytes.push(byte as u8);
+            }
+            Some(bytes)
+        }
+        Some(_) => {
+            return Err("invalid menu item JSON: 'icon' must be a string or byte array".to_string())
+        }
+    };
+
+    let submenu_items = match obj.get("submenuItems") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(children)) => Some(
+            children
+                .iter()
+                .map(menu_item_from_json_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => {
+            return Err("invalid menu item JSON: 'submenuItems' must be an array".to_string())
+        }
+    };
+
+    let about_metadata = match obj.get("aboutMetadata") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(meta)) => {
+            let field = |key: &str| -> Result<Option<String>, String> {
+                match meta.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(format!(
+                        "invalid aboutMetadata JSON: '{key}' must be a string"
+                    )),
+                }
+            };
+            let authors = match meta.get("authors") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Array(authors)) => Some(
+                    authors
+                        .iter()
+                        .map(|author| {
+                            author.as_str().map(str::to_string).ok_or_else(|| {
+                                "invalid aboutMetadata JSON: 'authors' must contain strings"
+                                    .to_string()
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                Some(_) => {
+                    return Err(
+                        "invalid aboutMetadata JSON: 'authors' must be an array".to_string()
+                    )
+                }
+            };
+            Some(openharmony_ability_plugin_menu::AboutMetadataData {
+                name: field("name")?,
+                version: field("version")?,
+                short_version: field("shortVersion")?,
+                authors,
+                comments: field("comments")?,
+                copyright: field("copyright")?,
+                license: field("license")?,
+                website: field("website")?,
+            })
+        }
+        Some(_) => {
+            return Err("invalid menu item JSON: 'aboutMetadata' must be an object".to_string())
+        }
+    };
+
+    Ok(MenuItemData {
+        id,
+        item_type,
+        text: string_field("text")?,
+        enabled: bool_field("enabled")?,
+        accelerator: string_field("accelerator")?,
+        accelerator_display_only: bool_field("acceleratorDisplayOnly")?,
+        predefined_type: string_field("predefinedType")?,
+        checked: bool_field("checked")?,
+        icon,
+        native_icon: string_field("nativeIcon")?,
+        submenu_items,
+        about_metadata,
+    })
 }
 
 fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -866,7 +1108,8 @@ fn start_event_listener() {
 
     std::thread::spawn(|| {
         let receiver = menu_event_receiver();
-        while let Ok(menu_id) = receiver.recv() {
+        while let Ok(event) = receiver.recv() {
+            let menu_id = event.menu_id;
             {
                 let guard = CHECK_ITEMS.lock().unwrap();
                 if let Some(checked) = guard.get(&menu_id) {
@@ -1668,7 +1911,7 @@ mod tests {
     // ─── Icon item ────────────────────────────────────────────────────────
 
     #[test]
-    fn icon_item_serializes_icon_to_base64_png() {
+    fn icon_item_serializes_icon_to_png_bytes() {
         let icon = Icon {
             inner: PlatformIcon {
                 raw: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255],
@@ -1679,12 +1922,9 @@ mod tests {
         let child = MenuChild::new_icon("Colored", true, Some(icon), None, None);
         let data = child.to_menu_item_data();
         assert_eq!(data.item_type, "icon");
-        assert!(data.icon.is_some());
-        // The icon should be valid base64
-        let icon_b64 = data.icon.unwrap();
-        let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &icon_b64).unwrap();
+        let png_bytes = data.icon.unwrap();
         // Should start with PNG magic
-        assert_eq!(&decoded[1..4], b"PNG");
+        assert_eq!(&png_bytes[1..4], b"PNG");
     }
 
     #[test]
@@ -1733,8 +1973,7 @@ mod tests {
         // All Option fields should be ABSENT from the JSON — not present as `null`.
         let child = MenuChild::new("Plain", true, None, Some(MenuId::new("plain_id")));
         let data = child.to_menu_item_data();
-        let json = serde_json::to_string(&data).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parsed = menu_item_to_json_value(&data);
         let obj = parsed.as_object().unwrap();
 
         // These fields have skip_serializing_if = "Option::is_none" and should
@@ -1781,8 +2020,7 @@ mod tests {
         // When Option fields are Some, they should be present in the JSON
         let child = MenuChild::new_check("Toggle", true, true, None, Some(MenuId::new("check_id")));
         let data = child.to_menu_item_data();
-        let json = serde_json::to_string(&data).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parsed = menu_item_to_json_value(&data);
         let obj = parsed.as_object().unwrap();
 
         assert!(obj.contains_key("checked"), "checked should be present when Some");
