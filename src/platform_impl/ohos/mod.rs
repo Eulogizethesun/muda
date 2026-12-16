@@ -665,6 +665,10 @@ impl MenuChild {
             text: Some(self.text.clone()),
             enabled: Some(self.enabled),
             accelerator: self.accelerator.clone().map(|k| k.to_string()),
+            // Platform accelerators keep their ordinary native handling: the
+            // ability crate renders the chord and dispatches it. `None` is the
+            // behavior this fork had before the field existed.
+            accelerator_display_only: None,
             predefined_type,
             checked: self.checked.as_ref().map(|c| c.load(Ordering::Relaxed)),
             icon: self.icon.as_ref().map(|i| {
