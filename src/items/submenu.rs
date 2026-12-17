@@ -4,12 +4,12 @@
 
 use std::{cell::RefCell, mem, rc::Rc};
 
-use crate::{
-    sealed::IsMenuItemBase, util::AddOp, ContextMenu, Icon, IsMenuItem, MenuId,
-    MenuItemKind, NativeIcon,
-};
 #[cfg(not(target_env = "ohos"))]
 use crate::dpi::Position;
+use crate::{
+    sealed::IsMenuItemBase, util::AddOp, ContextMenu, Icon, IsMenuItem, MenuId, MenuItemKind,
+    NativeIcon,
+};
 
 /// A menu that can be added to a [`Menu`] or another [`Submenu`].
 ///

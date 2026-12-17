@@ -213,6 +213,9 @@ pub use menu_id::MenuId;
 
 /// Injects the `MenuClient` created by tray-icon or tauri at startup.
 /// muda does not hold an `OpenHarmonyApp` reference, so it cannot create its own client.
+/// The first injected client stays for the life of the process (later calls
+/// are ignored), and injection attempts to replace the client's click sender
+/// with muda's (a failure, such as a closed session, is only logged).
 #[cfg(target_env = "ohos")]
 pub use platform_impl::set_menu_client;
 
@@ -233,7 +236,8 @@ pub use platform_impl::dispatch_menu_bridge_call;
 pub use platform_impl::set_menubar_visible;
 
 /// Pushes a raw menu JSON snapshot to a window's menubar (OHOS only; an empty
-/// array clears it), dispatched through the same dedicated worker thread.
+/// array clears it). Parsing happens on the calling thread; the bridge call is
+/// dispatched through the same dedicated worker thread.
 #[cfg(target_env = "ohos")]
 pub use platform_impl::set_menu_json;
 
