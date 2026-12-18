@@ -74,41 +74,37 @@ static CHECK_ITEMS: once_cell::sync::Lazy<Mutex<HashMap<String, Arc<AtomicBool>>
 // observes through `CheckMenuItem::is_checked()`. Consumers keep no state
 // mirror of their own.
 
-// ─── MenuClient initialization (injected by tray-icon or tauri) ─────────────
-// muda does not hold an OpenHarmonyApp reference; tray-icon's set_ohos_app
-// creates a MenuClient and injects it here via set_menu_client().
+// ─── MenuClient state (injected by tray-icon or tauri) ────────────────────
+// muda does not create its own MenuClient at startup: tray-icon (or tauri)
+// injects the client together with its OpenHarmonyApp, and muda keeps the app
+// so it can rebuild the client for the next Ability session.
 
-static MENU_CLIENT: once_cell::sync::OnceCell<openharmony_ability_plugin_menu::MenuClient> =
-    once_cell::sync::OnceCell::new();
+struct MenuClientSlot {
+    app: openharmony_ability::OpenHarmonyApp,
+    client: openharmony_ability_plugin_menu::MenuClient,
+}
 
-/// Called by tray-icon (or tauri) at startup to inject the MenuClient.
-/// muda does not create its own MenuClient (it does not hold OpenHarmonyApp).
+static MENU_CLIENT: Mutex<Option<MenuClientSlot>> = Mutex::new(None);
+
+/// Installs (or replaces) the MenuClient for the current OHOS Ability session.
+/// muda does not create its own client (it does not own the app lifecycle);
+/// the injector passes its `OpenHarmonyApp` alongside the client.
 ///
-/// The client is owned by muda's process-global `OnceCell`: the first call
-/// wins, later calls (re-initialization, another session) warn and are
-/// ignored, and the stored client is never replaced or cleared. Registering it
-/// also attempts to install muda's event channel with `set_click_sender`,
-/// replacing any sender installed on that client earlier; if that fails (for
-/// example the bridge session is already closed) a warning is logged and the
-/// stored client remains without muda's sender.
-pub fn set_menu_client(client: openharmony_ability_plugin_menu::MenuClient) {
-    // Idempotent: OnceCell cannot be overwritten, so on a second call we warn
-    // and return instead of panicking. The first-call behavior is unchanged.
-    if MENU_CLIENT.set(client).is_err() {
-        log::warn!(
-            "[muda] set_menu_client called more than once; ignoring duplicate initialization"
-        );
-        return;
-    }
-    // Eagerly initialize the event channel so the sender is registered with
-    // plugin-menu before any bridge event can arrive.
-    if let Err(e) = MENU_CLIENT
-        .get()
-        .expect("MENU_CLIENT set immediately before")
-        .set_click_sender(MENU_EVENT_CHANNEL.0.clone())
-    {
+/// Every call replaces the previous client and installs muda's click sender on
+/// the new one; a failure (for example a session that is already closed) is
+/// only logged. The stored app is used by `active_menu_client` to rebuild the
+/// client and re-install the sender when a later Ability session starts in the
+/// same process.
+pub fn set_menu_client(
+    app: openharmony_ability::OpenHarmonyApp,
+    client: openharmony_ability_plugin_menu::MenuClient,
+) {
+    if let Err(e) = client.set_click_sender(MENU_EVENT_CHANNEL.0.clone()) {
         log::warn!("[muda] failed to register menu click sender: {}", e);
     }
+    *MENU_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuClientSlot { app, client });
+    // Eagerly initialize the event channel so the sender is registered with
+    // plugin-menu before any bridge event can arrive.
     let _ = menu_event_receiver();
 }
 
@@ -134,24 +130,52 @@ fn record_bridge_error(op: &str, err: &impl fmt::Display) {
     *LAST_BRIDGE_ERROR.lock().unwrap() = Some(format!("{}: {}", op, err));
 }
 
+/// Returns the MenuClient bound to the currently active bridge session.
+///
+/// When the stored client belongs to a session that has since been destroyed
+/// (`AbilityDestroyed` closes its runtime and retires its plugin state), the
+/// client is rebuilt from the stored `OpenHarmonyApp` and muda's click sender is
+/// installed on the new session state before the client is returned.
+fn active_menu_client(
+    op: &str,
+) -> std::result::Result<openharmony_ability_plugin_menu::MenuClient, String> {
+    let mut slot = MENU_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = slot.as_mut() else {
+        return Err("MENU_CLIENT not initialized".to_string());
+    };
+    if entry.client.is_active() {
+        return Ok(entry.client.clone());
+    }
+    match openharmony_ability_plugin_menu::MenuClient::new(&entry.app) {
+        Ok(client) => {
+            if let Err(e) = client.set_click_sender(MENU_EVENT_CHANNEL.0.clone()) {
+                log::warn!("[muda] failed to register menu click sender: {}", e);
+            }
+            entry.client = client.clone();
+            Ok(client)
+        }
+        Err(e) => Err(format!("{op}: no active menu session ({e})")),
+    }
+}
+
 /// Runs `f` with the MenuClient on the calling (worker) thread. A missing
-/// client is recorded as a bridge error instead of panicking: a panicking
-/// worker thread dies permanently and silently drops every subsequent menu
-/// bridge call.
+/// client or inactive session is recorded as a bridge error instead of
+/// panicking: a panicking worker thread dies permanently and silently drops
+/// every subsequent menu bridge call.
 fn with_menu_client(op: &str, f: impl FnOnce(&openharmony_ability_plugin_menu::MenuClient)) {
-    match MENU_CLIENT.get() {
-        Some(client) => f(client),
-        None => {
-            log::error!("[muda] {} skipped: MENU_CLIENT not initialized", op);
-            *LAST_BRIDGE_ERROR.lock().unwrap() =
-                Some(format!("{}: MENU_CLIENT not initialized", op));
+    match active_menu_client(op) {
+        Ok(client) => f(&client),
+        Err(reason) => {
+            log::error!("[muda] {} skipped: {}", op, reason);
+            *LAST_BRIDGE_ERROR.lock().unwrap() = Some(format!("{}: {}", op, reason));
         }
     }
 }
 
 // ─── Menu event channel (owned by muda) ─────────────────────────────────────
 // muda owns the MENU_EVENT_CHANNEL. Its Sender is installed on the active
-// session's MenuClient (via set_click_sender in set_menu_client) so
+// session's MenuClient when the client is injected (`set_menu_client`) and again
+// whenever `active_menu_client` rebuilds the client for a new session, so
 // on_main_thread_event can forward decoded click events here. tray-icon also
 // calls send_menu_event() to inject tray menu clicks into this channel. The
 // event listener thread (start_event_listener) consumes from

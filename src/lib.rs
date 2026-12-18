@@ -211,11 +211,14 @@ pub use items::*;
 pub use menu::*;
 pub use menu_id::MenuId;
 
-/// Injects the `MenuClient` created by tray-icon or tauri at startup.
-/// muda does not hold an `OpenHarmonyApp` reference, so it cannot create its own client.
-/// The first injected client stays for the life of the process (later calls
-/// are ignored), and injection attempts to replace the client's click sender
-/// with muda's (a failure, such as a closed session, is only logged).
+/// Injects the `OpenHarmonyApp` and `MenuClient` created by tray-icon or tauri.
+/// muda does not own the app lifecycle, so the injector builds the client and
+/// passes the app alongside it. Each call replaces any previously injected
+/// client and installs muda's click sender on the new one (a failure, such as a
+/// closed session, is only logged). When the Ability session that owns the
+/// client is destroyed and a new session starts in the same process, muda
+/// rebuilds the client from the stored app on the next menu operation and
+/// re-installs the sender for that session.
 #[cfg(target_env = "ohos")]
 pub use platform_impl::set_menu_client;
 
