@@ -136,9 +136,8 @@ fn record_bridge_error(op: &str, err: &impl fmt::Display) {
 /// (`AbilityDestroyed` closes its runtime and retires its plugin state), the
 /// client is rebuilt from the stored `OpenHarmonyApp` and muda's click sender is
 /// installed on the new session state before the client is returned.
-fn active_menu_client(
-    op: &str,
-) -> std::result::Result<openharmony_ability_plugin_menu::MenuClient, String> {
+fn active_menu_client() -> std::result::Result<openharmony_ability_plugin_menu::MenuClient, String>
+{
     let mut slot = MENU_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
     let Some(entry) = slot.as_mut() else {
         return Err("MENU_CLIENT not initialized".to_string());
@@ -154,7 +153,7 @@ fn active_menu_client(
             entry.client = client.clone();
             Ok(client)
         }
-        Err(e) => Err(format!("{op}: no active menu session ({e})")),
+        Err(e) => Err(format!("no active menu session ({e})")),
     }
 }
 
@@ -163,7 +162,7 @@ fn active_menu_client(
 /// panicking: a panicking worker thread dies permanently and silently drops
 /// every subsequent menu bridge call.
 fn with_menu_client(op: &str, f: impl FnOnce(&openharmony_ability_plugin_menu::MenuClient)) {
-    match active_menu_client(op) {
+    match active_menu_client() {
         Ok(client) => f(&client),
         Err(reason) => {
             log::error!("[muda] {} skipped: {}", op, reason);
