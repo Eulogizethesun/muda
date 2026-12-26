@@ -57,8 +57,9 @@ impl fmt::Display for KeyAccelerator {
     }
 }
 
-// Use openharmony-ability-plugin-menu's MenuItemData for serialization
-use openharmony_ability_plugin_menu::MenuItemData;
+// Shared item model from plugin-menu; converted manually by
+// menu_item_to_json_value and parsed by menu_items_from_json below.
+use openharmony_ability_plugin_menu::{MenuClickEvent, MenuItemData};
 
 static COUNTER: Counter = Counter::new();
 
@@ -73,24 +74,35 @@ static CHECK_ITEMS: once_cell::sync::Lazy<Mutex<HashMap<String, Arc<AtomicBool>>
 // observes through `CheckMenuItem::is_checked()`. Consumers keep no state
 // mirror of their own.
 
-// ─── MenuClient initialization (injected by tray-icon or tauri) ─────────────
-// muda does not hold an OpenHarmonyApp reference; tray-icon's set_ohos_app
-// creates a MenuClient and injects it here via set_menu_client().
+// ─── MenuClient state (injected by tray-icon or tauri) ────────────────────
+// muda does not create its own MenuClient at startup: tray-icon (or tauri)
+// injects the client together with its OpenHarmonyApp, and muda keeps the app
+// so it can rebuild the client for the next Ability session.
 
-static MENU_CLIENT: once_cell::sync::OnceCell<openharmony_ability_plugin_menu::MenuClient> =
-    once_cell::sync::OnceCell::new();
+struct MenuClientSlot {
+    app: openharmony_ability::OpenHarmonyApp,
+    client: openharmony_ability_plugin_menu::MenuClient,
+}
 
-/// Called by tray-icon (or tauri) at startup to inject the MenuClient.
-/// muda does not create its own MenuClient (it does not hold OpenHarmonyApp).
-pub fn set_menu_client(client: openharmony_ability_plugin_menu::MenuClient) {
-    // Idempotent: OnceCell cannot be overwritten, so on a second call we warn
-    // and return instead of panicking. The first-call behavior is unchanged.
-    if MENU_CLIENT.set(client).is_err() {
-        log::warn!(
-            "[muda] set_menu_client called more than once; ignoring duplicate initialization"
-        );
-        return;
+static MENU_CLIENT: Mutex<Option<MenuClientSlot>> = Mutex::new(None);
+
+/// Installs (or replaces) the MenuClient for the current OHOS Ability session.
+/// muda does not create its own client (it does not own the app lifecycle);
+/// the injector passes its `OpenHarmonyApp` alongside the client.
+///
+/// Every call replaces the previous client and installs muda's click sender on
+/// the new one; a failure (for example a session that is already closed) is
+/// only logged. The stored app is used by `active_menu_client` to rebuild the
+/// client and re-install the sender when a later Ability session starts in the
+/// same process.
+pub fn set_menu_client(
+    app: openharmony_ability::OpenHarmonyApp,
+    client: openharmony_ability_plugin_menu::MenuClient,
+) {
+    if let Err(e) = client.set_click_sender(MENU_EVENT_CHANNEL.0.clone()) {
+        log::warn!("[muda] failed to register menu click sender: {}", e);
     }
+    *MENU_CLIENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(MenuClientSlot { app, client });
     // Eagerly initialize the event channel so the sender is registered with
     // plugin-menu before any bridge event can arrive.
     let _ = menu_event_receiver();
@@ -111,53 +123,80 @@ pub fn last_bridge_error() -> Option<String> {
     LAST_BRIDGE_ERROR.lock().unwrap().clone()
 }
 
-/// Records a bridge failure from the worker thread.
+/// Records a bridge failure: from the bridge worker thread or from
+/// pre-dispatch validation on the calling thread (`set_menu_json` parse).
 fn record_bridge_error(op: &str, err: &impl fmt::Display) {
-    log::warn!("[muda] {} error in worker: {}", op, err);
+    log::warn!("[muda] {} error: {}", op, err);
     *LAST_BRIDGE_ERROR.lock().unwrap() = Some(format!("{}: {}", op, err));
 }
 
+/// Returns the MenuClient bound to the currently active bridge session.
+///
+/// When the stored client belongs to a session that has since been destroyed
+/// (`AbilityDestroyed` closes its runtime and retires its plugin state), the
+/// client is rebuilt from the stored `OpenHarmonyApp` and muda's click sender is
+/// installed on the new session state before the client is returned.
+fn active_menu_client() -> std::result::Result<openharmony_ability_plugin_menu::MenuClient, String>
+{
+    let mut slot = MENU_CLIENT.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = slot.as_mut() else {
+        return Err("MENU_CLIENT not initialized".to_string());
+    };
+    if entry.client.is_active() {
+        return Ok(entry.client.clone());
+    }
+    match openharmony_ability_plugin_menu::MenuClient::new(&entry.app) {
+        Ok(client) => {
+            if let Err(e) = client.set_click_sender(MENU_EVENT_CHANNEL.0.clone()) {
+                log::warn!("[muda] failed to register menu click sender: {}", e);
+            }
+            entry.client = client.clone();
+            Ok(client)
+        }
+        Err(e) => Err(format!("no active menu session ({e})")),
+    }
+}
+
 /// Runs `f` with the MenuClient on the calling (worker) thread. A missing
-/// client is recorded as a bridge error instead of panicking: a panicking
-/// worker thread dies permanently and silently drops every subsequent menu
-/// bridge call.
+/// client or inactive session is recorded as a bridge error instead of
+/// panicking: a panicking worker thread dies permanently and silently drops
+/// every subsequent menu bridge call.
 fn with_menu_client(op: &str, f: impl FnOnce(&openharmony_ability_plugin_menu::MenuClient)) {
-    match MENU_CLIENT.get() {
-        Some(client) => f(client),
-        None => {
-            log::error!("[muda] {} skipped: MENU_CLIENT not initialized", op);
-            *LAST_BRIDGE_ERROR.lock().unwrap() =
-                Some(format!("{}: MENU_CLIENT not initialized", op));
+    match active_menu_client() {
+        Ok(client) => f(&client),
+        Err(reason) => {
+            log::error!("[muda] {} skipped: {}", op, reason);
+            *LAST_BRIDGE_ERROR.lock().unwrap() = Some(format!("{}: {}", op, reason));
         }
     }
 }
 
 // ─── Menu event channel (owned by muda) ─────────────────────────────────────
-// muda owns the MENU_EVENT_CHANNEL. The Sender is registered with plugin-menu
-// (via register_menu_event_sender) so on_main_thread_event can forward decoded
-// menu_id strings here. tray-icon also calls send_menu_event() to inject tray
-// menu clicks into this channel. The event listener thread (start_event_listener)
-// consumes from menu_event_receiver().
+// muda owns the MENU_EVENT_CHANNEL. Its Sender is installed on the active
+// session's MenuClient when the client is injected (`set_menu_client`) and again
+// whenever `active_menu_client` rebuilds the client for a new session, so
+// on_main_thread_event can forward decoded click events here. tray-icon also
+// calls send_menu_event() to inject tray menu clicks into this channel. The
+// event listener thread (start_event_listener) consumes from
+// menu_event_receiver().
 
 static MENU_EVENT_CHANNEL: once_cell::sync::Lazy<(
-    crossbeam_channel::Sender<String>,
-    crossbeam_channel::Receiver<String>,
-)> = once_cell::sync::Lazy::new(|| {
-    let (tx, rx) = crossbeam_channel::unbounded();
-    // Register our sender with plugin-menu so bridge events reach this channel.
-    openharmony_ability_plugin_menu::register_menu_event_sender(tx.clone());
-    (tx, rx)
-});
+    crossbeam_channel::Sender<MenuClickEvent>,
+    crossbeam_channel::Receiver<MenuClickEvent>,
+)> = once_cell::sync::Lazy::new(crossbeam_channel::unbounded);
 
 /// Returns the menu event receiver (consumed by muda's event listener thread).
-pub fn menu_event_receiver() -> &'static crossbeam_channel::Receiver<String> {
+pub fn menu_event_receiver() -> &'static crossbeam_channel::Receiver<MenuClickEvent> {
     &MENU_EVENT_CHANNEL.1
 }
 
 /// Sends a menu event into muda's channel (called by tray-icon to bridge
 /// StatusBar menu clicks into muda's event stream).
 pub fn send_menu_event(menu_id: String) {
-    let _ = MENU_EVENT_CHANNEL.0.send(menu_id);
+    let _ = MENU_EVENT_CHANNEL.0.send(MenuClickEvent {
+        menu_id,
+        window_id: None,
+    });
 }
 
 // ─── Bridge worker thread ───────────────────────────────────────────────────
@@ -209,14 +248,21 @@ pub fn set_menubar_visible(visible: bool, window_id: &str) {
 }
 
 /// Pushes a raw menu JSON snapshot to a window's menubar (an empty array
-/// clears it), routed through the dedicated worker thread — same FIFO
-/// rationale as [`set_menubar_visible`].
+/// clears it). The JSON is parsed on the calling thread so malformed input is
+/// recorded immediately; the bridge call itself is routed through the
+/// dedicated worker thread — same FIFO rationale as [`set_menubar_visible`].
 pub fn set_menu_json(json_data: &str, window_id: &str) {
-    let json_data = json_data.to_string();
+    let items = match menu_items_from_json(json_data) {
+        Ok(items) => items,
+        Err(e) => {
+            record_bridge_error("set_menu_json", &e);
+            return;
+        }
+    };
     let window_id = window_id.to_string();
     dispatch_menu_bridge_call(move || {
         with_menu_client("set_menu_json", |client| {
-            if let Err(e) = futures_executor::block_on(client.set_menu_json(json_data, window_id)) {
+            if let Err(e) = futures_executor::block_on(client.set_menubar_items(items, window_id)) {
                 record_bridge_error("set_menu_json", &e);
             }
         });
@@ -322,7 +368,7 @@ impl Menu {
     }
 
     pub fn to_json(&self) -> String {
-        serde_json::to_string(&self.to_menu_items()).unwrap_or_default()
+        menu_items_to_json(&self.to_menu_items())
     }
 
     pub fn popup(&self, x: Option<f64>, y: Option<f64>, window_id: &str) -> crate::Result<()> {
@@ -336,9 +382,8 @@ impl Menu {
         // a stale value. collect_check_items clears and rebuilds the map, so
         // this is idempotent.
         collect_check_items(&self.children);
-        let json = self.to_json();
         let request = openharmony_ability_plugin_menu::MenuSetMenubarRequest {
-            json_data: json,
+            items: self.to_menu_items(),
             window_id: window_id.to_string(),
         };
         // Dispatch to the menu bridge worker (fire-and-forget). Without this,
@@ -373,15 +418,12 @@ fn dispatch_popup(
 ) -> crate::Result<()> {
     init_menu_event_listener();
     collect_check_items(children);
-    let json = serde_json::to_string(
-        &children
-            .iter()
-            .map(|c| c.borrow().to_menu_item_data())
-            .collect::<Vec<_>>(),
-    )
-    .unwrap_or_default();
+    let items = children
+        .iter()
+        .map(|c| c.borrow().to_menu_item_data())
+        .collect::<Vec<_>>();
     let request = openharmony_ability_plugin_menu::MenuPopupRequest {
-        json_data: json,
+        items,
         x,
         y,
         window_id: window_id.to_string(),
@@ -519,7 +561,9 @@ impl MenuChild {
             children: None,
             checked: None,
             icon: None,
-            native_icon: native_icon.and_then(native_icon_to_ohos).map(|s| s.to_string()),
+            native_icon: native_icon
+                .and_then(native_icon_to_ohos)
+                .map(|s| s.to_string()),
             predefined_item_type: None,
         }
     }
@@ -632,8 +676,10 @@ impl MenuChild {
             MenuItemType::Icon => "icon",
         };
 
-        let predefined_type = self.predefined_item_type.as_ref().map(|t| {
-            match t {
+        let predefined_type = self
+            .predefined_item_type
+            .as_ref()
+            .map(|t| match t {
                 PredefinedMenuItemType::Separator => "separator",
                 PredefinedMenuItemType::Copy => "copy",
                 PredefinedMenuItemType::Cut => "cut",
@@ -653,8 +699,8 @@ impl MenuChild {
                 PredefinedMenuItemType::Services => "services",
                 PredefinedMenuItemType::BringAllToFront => "bringAllToFront",
                 PredefinedMenuItemType::None => "none",
-            }
-        }).map(|s| s.to_string());
+            })
+            .map(|s| s.to_string());
 
         MenuItemData {
             id: self.id.0.clone(),
@@ -665,28 +711,36 @@ impl MenuChild {
             text: Some(self.text.clone()),
             enabled: Some(self.enabled),
             accelerator: self.accelerator.clone().map(|k| k.to_string()),
+            // Platform accelerators keep their ordinary native handling: the
+            // ability crate renders the chord and dispatches it. `None` is the
+            // behavior this fork had before the field existed.
+            accelerator_display_only: None,
             predefined_type,
             checked: self.checked.as_ref().map(|c| c.load(Ordering::Relaxed)),
-            icon: self.icon.as_ref().map(|i| {
-                let png_data = encode_rgba_to_png(&i.inner.raw, i.inner.width, i.inner.height);
-                base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png_data)
-            }),
+            icon: self
+                .icon
+                .as_ref()
+                .map(|i| encode_rgba_to_png(&i.inner.raw, i.inner.width, i.inner.height)),
             native_icon: self.native_icon.clone(),
             submenu_items: self.children.as_ref().map(|c| {
-                c.iter().map(|child| child.borrow().to_menu_item_data()).collect()
+                c.iter()
+                    .map(|child| child.borrow().to_menu_item_data())
+                    .collect()
             }),
             about_metadata: self.predefined_item_type.as_ref().and_then(|t| {
                 if let PredefinedMenuItemType::About(ref metadata) = t {
-                    metadata.as_ref().map(|m| openharmony_ability_plugin_menu::AboutMetadataData {
-                        name: m.name.clone(),
-                        version: m.version.clone(),
-                        short_version: m.short_version.clone(),
-                        authors: m.authors.clone(),
-                        comments: m.comments.clone(),
-                        copyright: m.copyright.clone(),
-                        license: m.license.clone(),
-                        website: m.website.clone(),
-                    })
+                    metadata
+                        .as_ref()
+                        .map(|m| openharmony_ability_plugin_menu::AboutMetadataData {
+                            name: m.name.clone(),
+                            version: m.version.clone(),
+                            short_version: m.short_version.clone(),
+                            authors: m.authors.clone(),
+                            comments: m.comments.clone(),
+                            copyright: m.copyright.clone(),
+                            license: m.license.clone(),
+                            website: m.website.clone(),
+                        })
                 } else {
                     None
                 }
@@ -787,10 +841,16 @@ impl MenuChild {
     }
 
     pub fn to_json(&self) -> String {
-        let items: Vec<MenuItemData> = self.children.as_ref().map(|c| {
-            c.iter().map(|child| child.borrow().to_menu_item_data()).collect()
-        }).unwrap_or_default();
-        serde_json::to_string(&items).unwrap_or_default()
+        let items: Vec<MenuItemData> = self
+            .children
+            .as_ref()
+            .map(|c| {
+                c.iter()
+                    .map(|child| child.borrow().to_menu_item_data())
+                    .collect()
+            })
+            .unwrap_or_default();
+        menu_items_to_json(&items)
     }
 
     pub fn popup(&self, x: Option<f64>, y: Option<f64>, window_id: &str) -> crate::Result<()> {
@@ -799,6 +859,234 @@ impl MenuChild {
         }
         Ok(())
     }
+}
+
+fn menu_items_to_json(items: &[MenuItemData]) -> String {
+    let values: Vec<serde_json::Value> = items.iter().map(menu_item_to_json_value).collect();
+    serde_json::to_string(&values).unwrap_or_default()
+}
+
+fn menu_item_to_json_value(item: &MenuItemData) -> serde_json::Value {
+    use serde_json::{Map, Value};
+
+    let mut obj = Map::new();
+    obj.insert("id".to_string(), Value::String(item.id.clone()));
+    obj.insert("type".to_string(), Value::String(item.item_type.clone()));
+    // Keep `text` and `enabled` present even when absent (null), matching the
+    // previous serializer's shape. Key order follows serde_json::Map (sorted
+    // unless the `preserve_order` feature is enabled), so `to_json` output is
+    // shape-compatible, not byte-identical to the old struct field order.
+    obj.insert(
+        "text".to_string(),
+        item.text
+            .as_ref()
+            .map(|text| Value::String(text.clone()))
+            .unwrap_or(Value::Null),
+    );
+    obj.insert(
+        "enabled".to_string(),
+        item.enabled.map(Value::Bool).unwrap_or(Value::Null),
+    );
+    if let Some(accelerator) = &item.accelerator {
+        obj.insert(
+            "accelerator".to_string(),
+            Value::String(accelerator.clone()),
+        );
+    }
+    if let Some(display_only) = item.accelerator_display_only {
+        obj.insert(
+            "acceleratorDisplayOnly".to_string(),
+            Value::Bool(display_only),
+        );
+    }
+    if let Some(predefined_type) = &item.predefined_type {
+        obj.insert(
+            "predefinedType".to_string(),
+            Value::String(predefined_type.clone()),
+        );
+    }
+    if let Some(checked) = item.checked {
+        obj.insert("checked".to_string(), Value::Bool(checked));
+    }
+    if let Some(icon) = &item.icon {
+        // Keep the legacy JSON shape (base64 string) for `to_json` callers;
+        // the bridge itself now carries raw PNG bytes.
+        let encoded = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, icon);
+        obj.insert("icon".to_string(), Value::String(encoded));
+    }
+    if let Some(native_icon) = &item.native_icon {
+        obj.insert("nativeIcon".to_string(), Value::String(native_icon.clone()));
+    }
+    if let Some(submenu_items) = &item.submenu_items {
+        obj.insert(
+            "submenuItems".to_string(),
+            Value::Array(submenu_items.iter().map(menu_item_to_json_value).collect()),
+        );
+    }
+    if let Some(metadata) = &item.about_metadata {
+        let mut meta = Map::new();
+        if let Some(v) = &metadata.name {
+            meta.insert("name".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.version {
+            meta.insert("version".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.short_version {
+            meta.insert("shortVersion".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.authors {
+            meta.insert(
+                "authors".to_string(),
+                Value::Array(v.iter().cloned().map(Value::String).collect()),
+            );
+        }
+        if let Some(v) = &metadata.comments {
+            meta.insert("comments".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.copyright {
+            meta.insert("copyright".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.license {
+            meta.insert("license".to_string(), Value::String(v.clone()));
+        }
+        if let Some(v) = &metadata.website {
+            meta.insert("website".to_string(), Value::String(v.clone()));
+        }
+        obj.insert("aboutMetadata".to_string(), Value::Object(meta));
+    }
+    Value::Object(obj)
+}
+
+fn menu_items_from_json(json_data: &str) -> Result<Vec<MenuItemData>, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(json_data).map_err(|e| format!("invalid menu JSON: {e}"))?;
+    let array = value
+        .as_array()
+        .ok_or_else(|| "invalid menu JSON: expected an array".to_string())?;
+    array.iter().map(menu_item_from_json_value).collect()
+}
+
+fn menu_item_from_json_value(value: &serde_json::Value) -> Result<MenuItemData, String> {
+    let obj = value
+        .as_object()
+        .ok_or_else(|| "invalid menu item JSON: expected an object".to_string())?;
+    let string_field = |key: &str| -> Result<Option<String>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+            Some(_) => Err(format!("invalid menu item JSON: '{key}' must be a string")),
+        }
+    };
+    let bool_field = |key: &str| -> Result<Option<bool>, String> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::Bool(b)) => Ok(Some(*b)),
+            Some(_) => Err(format!("invalid menu item JSON: '{key}' must be a boolean")),
+        }
+    };
+
+    let id =
+        string_field("id")?.ok_or_else(|| "invalid menu item JSON: missing 'id'".to_string())?;
+    let item_type = string_field("type")?
+        .ok_or_else(|| "invalid menu item JSON: missing 'type'".to_string())?;
+
+    let icon = match obj.get("icon") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(encoded)) => {
+            let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, encoded)
+                .map_err(|e| format!("invalid menu item JSON: bad base64 icon: {e}"))?;
+            Some(bytes)
+        }
+        Some(serde_json::Value::Array(values)) => {
+            let mut bytes = Vec::with_capacity(values.len());
+            for entry in values {
+                let byte = entry
+                    .as_u64()
+                    .filter(|v| *v <= u8::MAX as u64)
+                    .ok_or_else(|| {
+                        "invalid menu item JSON: icon array must contain bytes".to_string()
+                    })?;
+                bytes.push(byte as u8);
+            }
+            Some(bytes)
+        }
+        Some(_) => {
+            return Err("invalid menu item JSON: 'icon' must be a string or byte array".to_string())
+        }
+    };
+
+    let submenu_items = match obj.get("submenuItems") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Array(children)) => Some(
+            children
+                .iter()
+                .map(menu_item_from_json_value)
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+        Some(_) => {
+            return Err("invalid menu item JSON: 'submenuItems' must be an array".to_string())
+        }
+    };
+
+    let about_metadata = match obj.get("aboutMetadata") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::Object(meta)) => {
+            let field = |key: &str| -> Result<Option<String>, String> {
+                match meta.get(key) {
+                    None | Some(serde_json::Value::Null) => Ok(None),
+                    Some(serde_json::Value::String(s)) => Ok(Some(s.clone())),
+                    Some(_) => Err(format!(
+                        "invalid aboutMetadata JSON: '{key}' must be a string"
+                    )),
+                }
+            };
+            let authors = match meta.get("authors") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::Array(authors)) => Some(
+                    authors
+                        .iter()
+                        .map(|author| {
+                            author.as_str().map(str::to_string).ok_or_else(|| {
+                                "invalid aboutMetadata JSON: 'authors' must contain strings"
+                                    .to_string()
+                            })
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                ),
+                Some(_) => {
+                    return Err("invalid aboutMetadata JSON: 'authors' must be an array".to_string())
+                }
+            };
+            Some(openharmony_ability_plugin_menu::AboutMetadataData {
+                name: field("name")?,
+                version: field("version")?,
+                short_version: field("shortVersion")?,
+                authors,
+                comments: field("comments")?,
+                copyright: field("copyright")?,
+                license: field("license")?,
+                website: field("website")?,
+            })
+        }
+        Some(_) => {
+            return Err("invalid menu item JSON: 'aboutMetadata' must be an object".to_string())
+        }
+    };
+
+    Ok(MenuItemData {
+        id,
+        item_type,
+        text: string_field("text")?,
+        enabled: bool_field("enabled")?,
+        accelerator: string_field("accelerator")?,
+        accelerator_display_only: bool_field("acceleratorDisplayOnly")?,
+        predefined_type: string_field("predefinedType")?,
+        checked: bool_field("checked")?,
+        icon,
+        native_icon: string_field("nativeIcon")?,
+        submenu_items,
+        about_metadata,
+    })
 }
 
 fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
@@ -813,7 +1101,8 @@ fn encode_rgba_to_png(rgba: &[u8], width: u32, height: u32) -> Vec<u8> {
     png_data
 }
 
-static EVENT_LISTENER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static EVENT_LISTENER_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn collect_check_items(children: &[Rc<RefCell<MenuChild>>]) {
     let mut guard = CHECK_ITEMS.lock().unwrap();
@@ -862,7 +1151,8 @@ fn start_event_listener() {
 
     std::thread::spawn(|| {
         let receiver = menu_event_receiver();
-        while let Ok(menu_id) = receiver.recv() {
+        while let Ok(event) = receiver.recv() {
+            let menu_id = event.menu_id;
             {
                 let guard = CHECK_ITEMS.lock().unwrap();
                 if let Some(checked) = guard.get(&menu_id) {
@@ -898,7 +1188,10 @@ mod tests {
 
     #[test]
     fn submenu_accelerator_preserved() {
-        let accel = KeyAccelerator::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Key::Character("S".into()));
+        let accel = KeyAccelerator::new(
+            Some(Modifiers::CONTROL | Modifiers::SHIFT),
+            Key::Character("S".into()),
+        );
         let mut child = MenuChild::new_submenu("Save", true, None);
         child.set_key_accelerator(Some(accel)).unwrap();
         let data = child.to_menu_item_data();
@@ -912,21 +1205,21 @@ mod tests {
             name: Some("TestApp".to_string()),
             version: Some("1.0.0".to_string()),
             short_version: Some("1.0".to_string()),
-            authors: Some(vec!("Alice".to_string(), "Bob".to_string())),
+            authors: Some(vec!["Alice".to_string(), "Bob".to_string()]),
             copyright: Some("TestCorp".to_string()),
             ..Default::default()
         };
-        let child = MenuChild::new_predefined(
-            PredefinedMenuItemType::About(Some(metadata)),
-            None,
-        );
+        let child = MenuChild::new_predefined(PredefinedMenuItemType::About(Some(metadata)), None);
         let data = child.to_menu_item_data();
         assert!(data.about_metadata.is_some());
         let meta = data.about_metadata.unwrap();
         assert_eq!(meta.name.unwrap(), "TestApp");
         assert_eq!(meta.version.unwrap(), "1.0.0");
         assert_eq!(meta.short_version.unwrap(), "1.0");
-        assert_eq!(meta.authors.unwrap(), vec!("Alice".to_string(), "Bob".to_string()));
+        assert_eq!(
+            meta.authors.unwrap(),
+            vec!("Alice".to_string(), "Bob".to_string())
+        );
         assert_eq!(meta.copyright.unwrap(), "TestCorp");
         assert!(meta.comments.is_none());
         assert!(meta.license.is_none());
@@ -952,19 +1245,28 @@ mod tests {
 
     #[test]
     fn key_accelerator_display_ctrl_shift() {
-        let accel = KeyAccelerator::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Key::Character("S".into()));
+        let accel = KeyAccelerator::new(
+            Some(Modifiers::CONTROL | Modifiers::SHIFT),
+            Key::Character("S".into()),
+        );
         assert_eq!(accel.to_string(), "Ctrl+Shift+S");
     }
 
     #[test]
     fn key_accelerator_display_ctrl_alt() {
-        let accel = KeyAccelerator::new(Some(Modifiers::CONTROL | Modifiers::ALT), Key::Character("D".into()));
+        let accel = KeyAccelerator::new(
+            Some(Modifiers::CONTROL | Modifiers::ALT),
+            Key::Character("D".into()),
+        );
         assert_eq!(accel.to_string(), "Ctrl+Alt+D");
     }
 
     #[test]
     fn key_accelerator_display_full_combo() {
-        let accel = KeyAccelerator::new(Some(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT), Key::Character("X".into()));
+        let accel = KeyAccelerator::new(
+            Some(Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT),
+            Key::Character("X".into()),
+        );
         assert_eq!(accel.to_string(), "Ctrl+Shift+Alt+X");
     }
 
@@ -976,21 +1278,54 @@ mod tests {
 
     #[test]
     fn key_accelerator_display_special_keys() {
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Escape).to_string(), "Ctrl+Esc");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Delete).to_string(), "Ctrl+Del");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Insert).to_string(), "Ctrl+Ins");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::PageUp).to_string(), "Ctrl+PgUp");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::PageDown).to_string(), "Ctrl+PgDn");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Tab).to_string(), "Ctrl+Tab");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Character(" ".into())).to_string(), "Ctrl+Space");
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Escape).to_string(),
+            "Ctrl+Esc"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Delete).to_string(),
+            "Ctrl+Del"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Insert).to_string(),
+            "Ctrl+Ins"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::PageUp).to_string(),
+            "Ctrl+PgUp"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::PageDown).to_string(),
+            "Ctrl+PgDn"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Tab).to_string(),
+            "Ctrl+Tab"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Character(" ".into())).to_string(),
+            "Ctrl+Space"
+        );
     }
 
     #[test]
     fn key_accelerator_display_arrow_keys() {
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowLeft).to_string(), "Ctrl+Left");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowRight).to_string(), "Ctrl+Right");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowUp).to_string(), "Ctrl+Up");
-        assert_eq!(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowDown).to_string(), "Ctrl+Down");
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowLeft).to_string(),
+            "Ctrl+Left"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowRight).to_string(),
+            "Ctrl+Right"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowUp).to_string(),
+            "Ctrl+Up"
+        );
+        assert_eq!(
+            KeyAccelerator::new(Some(Modifiers::CONTROL), Key::ArrowDown).to_string(),
+            "Ctrl+Down"
+        );
     }
 
     #[test]
@@ -1051,9 +1386,28 @@ mod tests {
     #[test]
     fn menu_child_submenu_with_nested_items() {
         let mut submenu = MenuChild::new_submenu("File", true, None);
-        let open_item = MenuChild::new("Open", true, Some(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Character("O".into()))), None);
-        let save_item = MenuChild::new("Save", true, Some(KeyAccelerator::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Key::Character("S".into()))), None);
-        submenu.children = Some(vec![Rc::new(RefCell::new(open_item)), Rc::new(RefCell::new(save_item))]);
+        let open_item = MenuChild::new(
+            "Open",
+            true,
+            Some(KeyAccelerator::new(
+                Some(Modifiers::CONTROL),
+                Key::Character("O".into()),
+            )),
+            None,
+        );
+        let save_item = MenuChild::new(
+            "Save",
+            true,
+            Some(KeyAccelerator::new(
+                Some(Modifiers::CONTROL | Modifiers::SHIFT),
+                Key::Character("S".into()),
+            )),
+            None,
+        );
+        submenu.children = Some(vec![
+            Rc::new(RefCell::new(open_item)),
+            Rc::new(RefCell::new(save_item)),
+        ]);
         let data = submenu.to_menu_item_data();
         assert_eq!(data.item_type, "submenu");
         assert_eq!(data.text, Some("File".to_string()));
@@ -1107,7 +1461,8 @@ mod tests {
 
     #[test]
     fn menu_child_predefined_hide() {
-        let child = MenuChild::new_predefined(PredefinedMenuItemType::Hide, Some("Hide".to_string()));
+        let child =
+            MenuChild::new_predefined(PredefinedMenuItemType::Hide, Some("Hide".to_string()));
         let data = child.to_menu_item_data();
         assert_eq!(data.item_type, "predefined");
         assert_eq!(data.predefined_type.unwrap(), "hide");
@@ -1115,21 +1470,28 @@ mod tests {
 
     #[test]
     fn menu_child_predefined_close() {
-        let child = MenuChild::new_predefined(PredefinedMenuItemType::CloseWindow, Some("Close".to_string()));
+        let child = MenuChild::new_predefined(
+            PredefinedMenuItemType::CloseWindow,
+            Some("Close".to_string()),
+        );
         let data = child.to_menu_item_data();
         assert_eq!(data.predefined_type.unwrap(), "close");
     }
 
     #[test]
     fn menu_child_predefined_quit() {
-        let child = MenuChild::new_predefined(PredefinedMenuItemType::Quit, Some("Quit".to_string()));
+        let child =
+            MenuChild::new_predefined(PredefinedMenuItemType::Quit, Some("Quit".to_string()));
         let data = child.to_menu_item_data();
         assert_eq!(data.predefined_type.unwrap(), "quit");
     }
 
     #[test]
     fn menu_child_predefined_fullscreen() {
-        let child = MenuChild::new_predefined(PredefinedMenuItemType::Fullscreen, Some("Fullscreen".to_string()));
+        let child = MenuChild::new_predefined(
+            PredefinedMenuItemType::Fullscreen,
+            Some("Fullscreen".to_string()),
+        );
         let data = child.to_menu_item_data();
         assert_eq!(data.predefined_type.unwrap(), "fullscreen");
     }
@@ -1137,7 +1499,15 @@ mod tests {
     #[test]
     fn menu_to_json_structure() {
         let mut menu = Menu::new(None);
-        let item = MenuChild::new("Open", true, Some(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Character("O".into()))), None);
+        let item = MenuChild::new(
+            "Open",
+            true,
+            Some(KeyAccelerator::new(
+                Some(Modifiers::CONTROL),
+                Key::Character("O".into()),
+            )),
+            None,
+        );
         menu.children.push(Rc::new(RefCell::new(item)));
         let json_str = menu.to_json();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -1171,23 +1541,35 @@ mod tests {
     #[test]
     fn native_icon_add_maps_to_plus() {
         // `plus` replaced the early `ohos_star` placeholder (issue #112)
-        assert_eq!(native_icon_to_ohos(NativeIcon::Add), Some("sys.symbol.plus"));
+        assert_eq!(
+            native_icon_to_ohos(NativeIcon::Add),
+            Some("sys.symbol.plus")
+        );
     }
 
     #[test]
     fn native_icon_lock_locked_maps_to_ohos_lock() {
-        assert_eq!(native_icon_to_ohos(NativeIcon::LockLocked), Some("sys.symbol.ohos_lock"));
+        assert_eq!(
+            native_icon_to_ohos(NativeIcon::LockLocked),
+            Some("sys.symbol.ohos_lock")
+        );
     }
 
     #[test]
     fn native_icon_network_maps_to_ohos_wifi() {
-        assert_eq!(native_icon_to_ohos(NativeIcon::Network), Some("sys.symbol.ohos_wifi"));
+        assert_eq!(
+            native_icon_to_ohos(NativeIcon::Network),
+            Some("sys.symbol.ohos_wifi")
+        );
     }
 
     #[test]
     fn native_icon_folder_maps_to_sys_symbol_folder() {
         // Folder uses the unprefixed `folder` symbol; `ohos_folder` does not exist
-        assert_eq!(native_icon_to_ohos(NativeIcon::Folder), Some("sys.symbol.folder"));
+        assert_eq!(
+            native_icon_to_ohos(NativeIcon::Folder),
+            Some("sys.symbol.folder")
+        );
     }
 
     #[test]
@@ -1282,14 +1664,16 @@ mod tests {
     #[test]
     fn menu_child_new_native_icon_maps_extended_variant() {
         // Issue #112: previously-unmapped variants now render an icon
-        let child = MenuChild::new_native_icon("Bluetooth", true, Some(NativeIcon::Bluetooth), None, None);
+        let child =
+            MenuChild::new_native_icon("Bluetooth", true, Some(NativeIcon::Bluetooth), None, None);
         let data = child.to_menu_item_data();
         assert_eq!(data.native_icon, Some("sys.symbol.bluetooth".to_string()));
     }
 
     #[test]
     fn menu_child_set_native_icon_updates_mapping() {
-        let mut child = MenuChild::new_native_icon("X", true, Some(NativeIcon::Bluetooth), None, None);
+        let mut child =
+            MenuChild::new_native_icon("X", true, Some(NativeIcon::Bluetooth), None, None);
         assert_eq!(child.native_icon, Some("sys.symbol.bluetooth".to_string()));
         child.set_native_icon(Some(NativeIcon::Add));
         assert_eq!(child.native_icon, Some("sys.symbol.plus".to_string()));
@@ -1365,11 +1749,20 @@ mod tests {
     #[test]
     fn menu_children_remove_by_index() {
         let mut menu = Menu::new(None);
-        let item = Rc::new(RefCell::new(MenuChild::new("Item1", true, None, Some(MenuId::new("removable")))));
+        let item = Rc::new(RefCell::new(MenuChild::new(
+            "Item1",
+            true,
+            None,
+            Some(MenuId::new("removable")),
+        )));
         menu.children.push(item);
         assert_eq!(menu.children.len(), 1);
         // Simulate remove: find by id then remove
-        let idx = menu.children.iter().position(|c| c.borrow().id.0 == "removable").unwrap();
+        let idx = menu
+            .children
+            .iter()
+            .position(|c| c.borrow().id.0 == "removable")
+            .unwrap();
         menu.children.remove(idx);
         assert_eq!(menu.children.len(), 0);
     }
@@ -1398,13 +1791,23 @@ mod tests {
     #[test]
     fn submenu_child_add_and_remove_via_children() {
         let mut submenu = MenuChild::new_submenu("File", true, None);
-        let item = Rc::new(RefCell::new(MenuChild::new("Open", true, None, Some(MenuId::new("open_id")))));
+        let item = Rc::new(RefCell::new(MenuChild::new(
+            "Open",
+            true,
+            None,
+            Some(MenuId::new("open_id")),
+        )));
         submenu.children.as_mut().unwrap().push(item);
         assert_eq!(submenu.children.as_ref().unwrap().len(), 1);
 
         // Remove by finding by id
-        let idx = submenu.children.as_ref().unwrap().iter()
-            .position(|c| c.borrow().id.0 == "open_id").unwrap();
+        let idx = submenu
+            .children
+            .as_ref()
+            .unwrap()
+            .iter()
+            .position(|c| c.borrow().id.0 == "open_id")
+            .unwrap();
         submenu.children.as_mut().unwrap().remove(idx);
         assert_eq!(submenu.children.as_ref().unwrap().len(), 0);
     }
@@ -1412,7 +1815,15 @@ mod tests {
     #[test]
     fn submenu_child_to_json() {
         let mut submenu = MenuChild::new_submenu("Edit", true, None);
-        let cut = MenuChild::new("Cut", true, Some(KeyAccelerator::new(Some(Modifiers::CONTROL), Key::Character("X".into()))), None);
+        let cut = MenuChild::new(
+            "Cut",
+            true,
+            Some(KeyAccelerator::new(
+                Some(Modifiers::CONTROL),
+                Key::Character("X".into()),
+            )),
+            None,
+        );
         submenu.children = Some(vec![Rc::new(RefCell::new(cut))]);
         let json_str = submenu.to_json();
         let parsed: serde_json::Value = serde_json::from_str(&json_str).unwrap();
@@ -1451,7 +1862,9 @@ mod tests {
         let mut menu = Menu::new(None);
         let icon = Icon {
             inner: PlatformIcon {
-                raw: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255],
+                raw: vec![
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ],
                 width: 2,
                 height: 2,
             },
@@ -1470,7 +1883,9 @@ mod tests {
 
     #[test]
     fn encode_rgba_to_png_produces_valid_png() {
-        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255];
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
         let png = encode_rgba_to_png(&rgba, 2, 2);
         // PNG magic bytes
         assert!(png.len() > 8);
@@ -1484,9 +1899,21 @@ mod tests {
         // Save global state and restore at the end to avoid leaking across tests.
         let saved = std::mem::take(&mut *CHECK_ITEMS.lock().unwrap());
         let children: Vec<Rc<RefCell<MenuChild>>> = vec![
-            Rc::new(RefCell::new(MenuChild::new_check("A", true, true, None, Some(MenuId::new("c1"))))),
+            Rc::new(RefCell::new(MenuChild::new_check(
+                "A",
+                true,
+                true,
+                None,
+                Some(MenuId::new("c1")),
+            ))),
             Rc::new(RefCell::new(MenuChild::new("Regular", true, None, None))),
-            Rc::new(RefCell::new(MenuChild::new_check("B", true, false, None, Some(MenuId::new("c2"))))),
+            Rc::new(RefCell::new(MenuChild::new_check(
+                "B",
+                true,
+                false,
+                None,
+                Some(MenuId::new("c2")),
+            ))),
         ];
         collect_check_items(&children);
         let map = CHECK_ITEMS.lock().unwrap();
@@ -1502,11 +1929,15 @@ mod tests {
         // Save global state and restore at the end to avoid leaking across tests.
         let saved = std::mem::take(&mut *CHECK_ITEMS.lock().unwrap());
         let mut submenu = MenuChild::new_submenu("Sub", true, None);
-        let check = MenuChild::new_check("Nested", true, true, None, Some(MenuId::new("nested_check")));
+        let check = MenuChild::new_check(
+            "Nested",
+            true,
+            true,
+            None,
+            Some(MenuId::new("nested_check")),
+        );
         submenu.children = Some(vec![Rc::new(RefCell::new(check))]);
-        let children: Vec<Rc<RefCell<MenuChild>>> = vec![
-            Rc::new(RefCell::new(submenu)),
-        ];
+        let children: Vec<Rc<RefCell<MenuChild>>> = vec![Rc::new(RefCell::new(submenu))];
         collect_check_items(&children);
         let map = CHECK_ITEMS.lock().unwrap();
         assert!(map.contains_key("nested_check"));
@@ -1519,16 +1950,16 @@ mod tests {
         // Save global state and restore at the end to avoid leaking across tests.
         let saved = std::mem::take(&mut *CHECK_ITEMS.lock().unwrap());
         // First collect with one item
-        let children1: Vec<Rc<RefCell<MenuChild>>> = vec![
-            Rc::new(RefCell::new(MenuChild::new_check("A", true, true, None, Some(MenuId::new("old_check"))))),
-        ];
+        let children1: Vec<Rc<RefCell<MenuChild>>> = vec![Rc::new(RefCell::new(
+            MenuChild::new_check("A", true, true, None, Some(MenuId::new("old_check"))),
+        ))];
         collect_check_items(&children1);
         assert!(CHECK_ITEMS.lock().unwrap().contains_key("old_check"));
 
         // Then collect with different items — old should be gone
-        let children2: Vec<Rc<RefCell<MenuChild>>> = vec![
-            Rc::new(RefCell::new(MenuChild::new_check("B", true, false, None, Some(MenuId::new("new_check"))))),
-        ];
+        let children2: Vec<Rc<RefCell<MenuChild>>> = vec![Rc::new(RefCell::new(
+            MenuChild::new_check("B", true, false, None, Some(MenuId::new("new_check"))),
+        ))];
         collect_check_items(&children2);
         let map = CHECK_ITEMS.lock().unwrap();
         assert!(!map.contains_key("old_check"));
@@ -1588,13 +2019,14 @@ mod tests {
         // Save global state and restore at the end to avoid leaking across tests.
         let saved = std::mem::take(&mut *CHECK_ITEMS.lock().unwrap());
         let mut menu = Menu::new(None);
-        menu.children.push(Rc::new(RefCell::new(MenuChild::new_check(
-            "A",
-            true,
-            true,
-            None,
-            Some(MenuId::new("reg_check")),
-        ))));
+        menu.children
+            .push(Rc::new(RefCell::new(MenuChild::new_check(
+                "A",
+                true,
+                true,
+                None,
+                Some(MenuId::new("reg_check")),
+            ))));
         menu.register_check_items();
         assert!(CHECK_ITEMS.lock().unwrap().contains_key("reg_check"));
         *CHECK_ITEMS.lock().unwrap() = saved;
@@ -1611,39 +2043,141 @@ mod tests {
 
     #[test]
     fn predefined_copy_cut_paste_selectall() {
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Copy, None).to_menu_item_data().predefined_type.unwrap(), "copy");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Cut, None).to_menu_item_data().predefined_type.unwrap(), "cut");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Paste, None).to_menu_item_data().predefined_type.unwrap(), "paste");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::SelectAll, None).to_menu_item_data().predefined_type.unwrap(), "selectAll");
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Copy, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "copy"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Cut, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "cut"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Paste, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "paste"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::SelectAll, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "selectAll"
+        );
     }
 
     #[test]
     fn predefined_undo_redo() {
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Undo, None).to_menu_item_data().predefined_type.unwrap(), "undo");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Redo, None).to_menu_item_data().predefined_type.unwrap(), "redo");
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Undo, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "undo"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Redo, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "redo"
+        );
     }
 
     #[test]
     fn predefined_window_ops() {
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Minimize, None).to_menu_item_data().predefined_type.unwrap(), "minimize");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Maximize, None).to_menu_item_data().predefined_type.unwrap(), "maximize");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Fullscreen, None).to_menu_item_data().predefined_type.unwrap(), "fullscreen");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::CloseWindow, None).to_menu_item_data().predefined_type.unwrap(), "close");
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Minimize, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "minimize"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Maximize, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "maximize"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Fullscreen, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "fullscreen"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::CloseWindow, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "close"
+        );
     }
 
     #[test]
     fn predefined_app_ops() {
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Quit, None).to_menu_item_data().predefined_type.unwrap(), "quit");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Hide, None).to_menu_item_data().predefined_type.unwrap(), "hide");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::HideOthers, None).to_menu_item_data().predefined_type.unwrap(), "hideOthers");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::ShowAll, None).to_menu_item_data().predefined_type.unwrap(), "showAll");
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Quit, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "quit"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Hide, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "hide"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::HideOthers, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "hideOthers"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::ShowAll, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "showAll"
+        );
     }
 
     #[test]
     fn predefined_misc_ops() {
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::Services, None).to_menu_item_data().predefined_type.unwrap(), "services");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::BringAllToFront, None).to_menu_item_data().predefined_type.unwrap(), "bringAllToFront");
-        assert_eq!(MenuChild::new_predefined(PredefinedMenuItemType::None, None).to_menu_item_data().predefined_type.unwrap(), "none");
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::Services, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "services"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::BringAllToFront, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "bringAllToFront"
+        );
+        assert_eq!(
+            MenuChild::new_predefined(PredefinedMenuItemType::None, None)
+                .to_menu_item_data()
+                .predefined_type
+                .unwrap(),
+            "none"
+        );
     }
 
     #[test]
@@ -1656,7 +2190,10 @@ mod tests {
 
     #[test]
     fn predefined_custom_text_override() {
-        let child = MenuChild::new_predefined(PredefinedMenuItemType::Copy, Some("Copy to Clipboard".to_string()));
+        let child = MenuChild::new_predefined(
+            PredefinedMenuItemType::Copy,
+            Some("Copy to Clipboard".to_string()),
+        );
         let data = child.to_menu_item_data();
         assert_eq!(data.text, Some("Copy to Clipboard".to_string()));
     }
@@ -1664,10 +2201,12 @@ mod tests {
     // ─── Icon item ────────────────────────────────────────────────────────
 
     #[test]
-    fn icon_item_serializes_icon_to_base64_png() {
+    fn icon_item_serializes_icon_to_png_bytes() {
         let icon = Icon {
             inner: PlatformIcon {
-                raw: vec![255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255],
+                raw: vec![
+                    255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+                ],
                 width: 2,
                 height: 2,
             },
@@ -1675,12 +2214,9 @@ mod tests {
         let child = MenuChild::new_icon("Colored", true, Some(icon), None, None);
         let data = child.to_menu_item_data();
         assert_eq!(data.item_type, "icon");
-        assert!(data.icon.is_some());
-        // The icon should be valid base64
-        let icon_b64 = data.icon.unwrap();
-        let decoded = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &icon_b64).unwrap();
+        let png_bytes = data.icon.unwrap();
         // Should start with PNG magic
-        assert_eq!(&decoded[1..4], b"PNG");
+        assert_eq!(&png_bytes[1..4], b"PNG");
     }
 
     #[test]
@@ -1717,31 +2253,52 @@ mod tests {
         assert_eq!(child.id().0, "child_id");
     }
 
-    // ─── skip_serializing_if: Option fields must be absent (not null) when None ──
-    // This is a regression guard for the OHOS 401 error: if serde emits `null`
-    // for None Option fields instead of omitting them, ArkTS statusBarManager
-    // rejects the JSON with a 401 "check param error". The skip_serializing_if
-    // attributes on MenuItemData must ensure absent, not null.
+    // ─── Skip-style Option fields must be absent (not null) when None ──
+    // Regression guard for the OHOS 401 error: if the JSON carries `null`
+    // for these Option fields instead of omitting them, ArkTS statusBarManager
+    // rejects it with a 401 "check param error". menu_item_to_json_value omits
+    // these None Option fields entirely, so they must be absent, not null.
+    // (`text` and `enabled` are Option fields deliberately emitted as `null`
+    // when None, matching the previous serializer's shape; see
+    // menu_item_to_json_value.)
 
     #[test]
     fn to_json_none_options_are_absent_not_null() {
         // A plain MenuItem with no accelerator, icon, predefined_type, checked, etc.
-        // All Option fields should be ABSENT from the JSON — not present as `null`.
+        // These skip-style Option fields should be ABSENT from the JSON — not
+        // present as `null` (unlike `text`/`enabled`, which stay present).
         let child = MenuChild::new("Plain", true, None, Some(MenuId::new("plain_id")));
         let data = child.to_menu_item_data();
-        let json = serde_json::to_string(&data).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parsed = menu_item_to_json_value(&data);
         let obj = parsed.as_object().unwrap();
 
-        // These fields have skip_serializing_if = "Option::is_none" and should
+        // These Option fields are omitted by menu_item_to_json_value and must
         // be ABSENT from the JSON when None (not present as null)
-        assert!(!obj.contains_key("accelerator"), "accelerator should be absent, not null");
-        assert!(!obj.contains_key("predefinedType"), "predefinedType should be absent, not null");
-        assert!(!obj.contains_key("checked"), "checked should be absent, not null");
+        assert!(
+            !obj.contains_key("accelerator"),
+            "accelerator should be absent, not null"
+        );
+        assert!(
+            !obj.contains_key("predefinedType"),
+            "predefinedType should be absent, not null"
+        );
+        assert!(
+            !obj.contains_key("checked"),
+            "checked should be absent, not null"
+        );
         assert!(!obj.contains_key("icon"), "icon should be absent, not null");
-        assert!(!obj.contains_key("nativeIcon"), "nativeIcon should be absent, not null");
-        assert!(!obj.contains_key("submenuItems"), "submenuItems should be absent, not null");
-        assert!(!obj.contains_key("aboutMetadata"), "aboutMetadata should be absent, not null");
+        assert!(
+            !obj.contains_key("nativeIcon"),
+            "nativeIcon should be absent, not null"
+        );
+        assert!(
+            !obj.contains_key("submenuItems"),
+            "submenuItems should be absent, not null"
+        );
+        assert!(
+            !obj.contains_key("aboutMetadata"),
+            "aboutMetadata should be absent, not null"
+        );
 
         // These fields are always present (not Option with skip)
         assert!(obj.contains_key("id"));
@@ -1763,11 +2320,20 @@ mod tests {
         let obj = items[0].as_object().unwrap();
 
         // No null values should appear for absent Option fields
-        for key in &["accelerator", "predefinedType", "checked", "icon", "nativeIcon", "submenuItems", "aboutMetadata"] {
+        for key in &[
+            "accelerator",
+            "predefinedType",
+            "checked",
+            "icon",
+            "nativeIcon",
+            "submenuItems",
+            "aboutMetadata",
+        ] {
             assert!(
                 !obj.contains_key(*key),
                 "{} should be absent (not null) when None — key present: {}",
-                key, obj.contains_key(*key)
+                key,
+                obj.contains_key(*key)
             );
         }
     }
@@ -1777,11 +2343,117 @@ mod tests {
         // When Option fields are Some, they should be present in the JSON
         let child = MenuChild::new_check("Toggle", true, true, None, Some(MenuId::new("check_id")));
         let data = child.to_menu_item_data();
-        let json = serde_json::to_string(&data).unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let parsed = menu_item_to_json_value(&data);
         let obj = parsed.as_object().unwrap();
 
-        assert!(obj.contains_key("checked"), "checked should be present when Some");
+        assert!(
+            obj.contains_key("checked"),
+            "checked should be present when Some"
+        );
         assert_eq!(obj["checked"], serde_json::Value::Bool(true));
+    }
+
+    #[test]
+    fn to_json_includes_accelerator_display_only() {
+        let data = MenuItemData {
+            id: "accel_display".to_string(),
+            item_type: "normal".to_string(),
+            text: Some("Paste".to_string()),
+            enabled: Some(true),
+            accelerator: Some("Ctrl+V".to_string()),
+            accelerator_display_only: Some(true),
+            predefined_type: None,
+            checked: None,
+            icon: None,
+            native_icon: None,
+            submenu_items: None,
+            about_metadata: None,
+        };
+        let parsed = menu_item_to_json_value(&data);
+        let obj = parsed.as_object().unwrap();
+        assert_eq!(obj["acceleratorDisplayOnly"], serde_json::Value::Bool(true));
+        assert_eq!(
+            obj["accelerator"],
+            serde_json::Value::String("Ctrl+V".to_string())
+        );
+    }
+
+    #[test]
+    fn menu_items_from_json_decodes_serialized_item() {
+        let data = MenuItemData {
+            id: "item_1".to_string(),
+            item_type: "check".to_string(),
+            text: Some("Toggle".to_string()),
+            enabled: Some(true),
+            accelerator: Some("Ctrl+T".to_string()),
+            accelerator_display_only: Some(true),
+            predefined_type: Some("About".to_string()),
+            checked: Some(true),
+            icon: Some(vec![0x89, 0x50, 0x4e, 0x47]),
+            native_icon: Some("sys.symbol.ohos_star".to_string()),
+            submenu_items: Some(vec![MenuItemData {
+                id: "child_1".to_string(),
+                item_type: "normal".to_string(),
+                text: Some("Child".to_string()),
+                enabled: Some(false),
+                accelerator: None,
+                accelerator_display_only: None,
+                predefined_type: None,
+                checked: None,
+                icon: None,
+                native_icon: None,
+                submenu_items: None,
+                about_metadata: None,
+            }]),
+            about_metadata: Some(openharmony_ability_plugin_menu::AboutMetadataData {
+                name: Some("Demo".to_string()),
+                version: Some("1.0.0".to_string()),
+                short_version: Some("1.0".to_string()),
+                authors: Some(vec!["Alice".to_string()]),
+                comments: Some("note".to_string()),
+                copyright: Some("(c)".to_string()),
+                license: Some("MIT".to_string()),
+                website: Some("https://example.test".to_string()),
+            }),
+        };
+
+        // Encode then decode through the raw JSON string: icon must survive
+        // the base64 round trip and every Option field must match.
+        let json = menu_items_to_json(std::slice::from_ref(&data));
+        let decoded = menu_items_from_json(&json).unwrap();
+        assert_eq!(decoded, vec![data]);
+    }
+
+    #[test]
+    fn menu_item_from_json_accepts_icon_byte_array_and_absent_optionals() {
+        let value: serde_json::Value =
+            serde_json::from_str(r#"{"id":"raw","type":"icon","icon":[1,2,255],"checked":null}"#)
+                .unwrap();
+        let item = menu_item_from_json_value(&value).unwrap();
+        assert_eq!(item.id, "raw");
+        assert_eq!(item.item_type, "icon");
+        assert_eq!(item.icon, Some(vec![1, 2, 255]));
+        assert_eq!(item.checked, None);
+        assert_eq!(item.text, None);
+        assert_eq!(item.enabled, None);
+        assert!(item.submenu_items.is_none());
+        assert!(item.about_metadata.is_none());
+    }
+
+    #[test]
+    fn menu_items_from_json_rejects_invalid_input() {
+        assert!(menu_items_from_json("not json").is_err());
+        assert!(menu_items_from_json("{}").is_err());
+        // Missing required `type`.
+        assert!(menu_items_from_json(r#"[{"id":"x"}]"#).is_err());
+        // Wrong field types.
+        assert!(menu_items_from_json(r#"[{"id":1,"type":"normal"}]"#).is_err());
+        assert!(menu_items_from_json(r#"[{"id":"x","type":"normal","enabled":"yes"}]"#).is_err());
+        assert!(menu_items_from_json(r#"[{"id":"x","type":"normal","icon":42}]"#).is_err());
+        assert!(menu_items_from_json(r#"[{"id":"x","type":"normal","icon":[256]}]"#).is_err());
+        assert!(menu_items_from_json(r#"[{"id":"x","type":"normal","submenuItems":{}}]"#).is_err());
+        assert!(
+            menu_items_from_json(r#"[{"id":"x","type":"normal","aboutMetadata":[]}]"#).is_err()
+        );
     }
 }

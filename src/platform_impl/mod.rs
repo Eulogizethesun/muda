@@ -35,7 +35,8 @@ use crate::{items::*, IsMenuItem, MenuItemKind, MenuItemType};
 pub(crate) use self::platform::*;
 
 // Public re-export so tray-icon can inject the MenuClient at startup.
-// muda does not hold an OpenHarmonyApp; tray-icon's set_ohos_app creates the client.
+// The injector passes its OpenHarmonyApp together with the client so muda can
+// rebuild the client for a new Ability session in the same process.
 #[cfg(target_env = "ohos")]
 pub use self::platform::set_menu_client;
 
